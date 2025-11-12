@@ -1,0 +1,184 @@
+/**************************************************************
+ * 🟢 Backoffice – Αυτόματος Processor (Gmail → Drive → Sheets)
+ * Έκδοση που παρήγαγε σωστά τη γραμμή 54
+ **************************************************************/
+
+const LABEL_NAME      = "ΑΙΤΗΣΗ";
+const DRIVE_FOLDER_ID = "0APOZ2x3Qx1b7Uk9PVA";
+const SPREADSHEET_ID  = "1LVWHlW7sALlHHVDe9KQ7ckHskItziU-f49F0b44uQMo";
+const MAIN_SHEET      = "Έλεγχος Αιτήσεων 2025";
+const CRITERIA_SHEET  = "Κριτήρια Ελέγχου";
+
+const PROVIDERS = {
+  "NRG": /(nrg supply)|(^|\W)nrg(\W|$)/i,
+  "Protergia": /protergia/i,
+  "ΔΕΗ": /(δεη|dei)/i,
+  "ΗΡΩΝ": /(ηρων|heron)/i,
+  "Elpedison": /elpedison/i,
+  "Volton": /volton/i,
+  "WATT + VOLT": /(watt.*volt|watt\s*\+\s*volt)/i,
+  "Φυσικό Αέριο": /(φυσικ).*?(αερ)/i,
+  "ZeniΘ": /(zeniθ|zenith)/i,
+  "Nova": /(^|\W)nova(\W|$)/i
+};
+
+// ============= MENU =================
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("Backoffice")
+    .addItem("📥 Έλεγχος Νέων Αιτήσεων", "processApplicationsScheduled")
+    .addSeparator()
+    .addItem("⏱ Trigger 15 λεπτών", "createTrigger15min")
+    .addToUi();
+}
+
+function createTrigger15min() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (["processApplicationsScheduled","autoLabelNewApplications"].includes(t.getHandlerFunction()))
+      ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger("autoLabelNewApplications").timeBased().everyMinutes(15).create();
+  ScriptApp.newTrigger("processApplicationsScheduled").timeBased().everyMinutes(15).create();
+  SpreadsheetApp.getActive().toast("✅ Trigger ανά 15’ ενεργό.", "Backoffice", 6);
+}
+
+// ============= ΚΥΡΙΑ ΡΟΗ =================
+function processApplicationsScheduled() {
+  const ss   = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const sh   = getOrCreateMainSheet_(ss);
+  const crit = getOrCreateCriteriaSheet_(ss);
+  const root = DriveApp.getFolderById(DRIVE_FOLDER_ID);
+  const label = GmailApp.getUserLabelByName(LABEL_NAME) || GmailApp.createLabel(LABEL_NAME);
+
+  const threads = GmailApp.search(`label:${LABEL_NAME} is:unread newer_than:30d`, 0, 50);
+  let processed = 0;
+
+  threads.forEach(thread => {
+    const threadId = thread.getId();
+    const msg = thread.getMessages().pop();
+    const subj = msg.getSubject() || "";
+    const from = msg.getFrom();
+    const attachments = msg.getAttachments({ includeInlineImages:false });
+    if (!attachments.length) return;
+
+    attachments.forEach(att => {
+      try {
+        const fileName = att.getName();
+        const combined = (fileName + " " + subj).toLowerCase();
+
+        const provider = detectProvider_(combined);
+        const appType  = detectApplicationType_(combined);
+        const partner  = extractPartnerId_(subj, fileName);
+
+        const provFolder = getOrCreateFolder_(root, provider);
+        const typeFolder = getOrCreateFolder_(provFolder, appType);
+        const uploaded = typeFolder.createFile(att);
+        uploaded.setName(fileName);
+        const link = uploaded.getUrl();
+
+        const check = checkAgainstCriteria_(crit, provider, appType, [fileName], subj);
+
+        // ✅ σωστή σειρά όπως τότε (γραμμή 54)
+        sh.appendRow([
+          new Date(),                     // A
+          from,                           // B
+          subj,                           // C
+          link,                           // D (Link Αρχείου)
+          check.status==="Πλήρης"?"OK":"Απαιτεί Έλεγχο", // E
+          appType,                        // F
+          provider,                       // G
+          partner,                        // H
+          check.status,                   // I
+          check.missing.join(", "),       // J
+          threadId,                       // K
+          "✅ OK"                          // L
+        ]);
+        processed++;
+
+      } catch (err) {
+        sh.appendRow([
+          new Date(), from, subj, "", "Σφάλμα", "", "", "",
+          "Αποτυχία", "Σφάλμα: "+err.message, thread.getId(), "❌"
+        ]);
+      }
+    });
+
+    thread.removeLabel(label);
+    thread.markRead();
+  });
+
+  SpreadsheetApp.getActive().toast(`✔ Ολοκληρώθηκε: ${processed} αιτήσεις.`, "Backoffice", 6);
+}
+
+// ============= HELPERS =================
+function getOrCreateMainSheet_(ss){
+  let sh = ss.getSheetByName(MAIN_SHEET);
+  if(!sh) sh = ss.insertSheet(MAIN_SHEET);
+  if(sh.getLastRow()<1){
+    sh.appendRow([
+      "Ημερομηνία","Αποστολέας","Θέμα","Link Αρχείου","Κατάσταση",
+      "Τύπος Αίτησης","Πάροχος","Αρ. Συνεργάτη",
+      "Πληρότητα","Ελλείποντα Δικαιολογητικά","Thread ID","Email Status"
+    ]);
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+function getOrCreateCriteriaSheet_(ss){
+  let cs = ss.getSheetByName(CRITERIA_SHEET);
+  if(!cs) cs = ss.insertSheet(CRITERIA_SHEET);
+  if(cs.getLastRow()<2){
+    cs.appendRow(["Πάροχος","Τύπος Αίτησης","Απαιτούμενα"]);
+    cs.appendRow(["NRG","Φυσικό Πρόσωπο","Αίτηση, Ταυτότητα, IBAN, Ε9"]);
+    cs.appendRow(["NRG","Νομικό Πρόσωπο","Αίτηση, ΦΕΚ, Καταστατικό, ΓΕΜΗ, IBAN"]);
+    cs.appendRow(["ΔΕΗ","Νομικό Πρόσωπο","Αίτηση, ΦΕΚ, ΓΕΜΗ, IBAN"]);
+  }
+  return cs;
+}
+
+function detectProvider_(text){
+  for(const [name,rx] of Object.entries(PROVIDERS)){
+    if(rx.test(text)) return name;
+  }
+  return "Άγνωστος";
+}
+
+function detectApplicationType_(text){
+  return /(νομικ|εταιρ|ae|ike|oe|ee)/i.test(text)
+    ? "Νομικό Πρόσωπο" : "Φυσικό Πρόσωπο";
+}
+
+function getOrCreateFolder_(parent,name){
+  const it=parent.getFoldersByName(name);
+  return it.hasNext()?it.next():parent.createFolder(name);
+}
+
+function extractPartnerId_(subject,fileName){
+  const src = (subject+" "+fileName).toLowerCase();
+  const match = src.match(/\b(\d{6,8})\b/);
+  return match?match[1]:"";
+}
+
+function checkAgainstCriteria_(critSheet,provider,appType,attachNames,subject){
+  const rows=critSheet.getRange(2,1,critSheet.getLastRow()-1,3).getValues();
+  const map=new Map();
+  rows.forEach(([prov,type,csv])=>{
+    const key=`${prov}|${type}`.toLowerCase();
+    map.set(key,csv.split(",").map(s=>s.trim()));
+  });
+
+  const keyProv=`${provider}|${appType}`.toLowerCase();
+  const req=map.get(keyProv)||[];
+  const found=[...attachNames.map(n=>n.toLowerCase()),subject.toLowerCase()];
+  const missing=req.filter(r=>!found.some(f=>f.includes(r.toLowerCase())));
+  return{status:missing.length?"Ελλιπής":"Πλήρης",missing};
+}
+
+function autoLabelNewApplications(){
+  const label = GmailApp.getUserLabelByName(LABEL_NAME)||GmailApp.createLabel(LABEL_NAME);
+  const threads = GmailApp.search('in:inbox -label:'+LABEL_NAME+' subject:ΑΙΤΗΣΗ');
+  threads.forEach(t=>label.addToThread(t));
+  SpreadsheetApp.getActive().toast("🏷 "+threads.length+" νέα emails επισημάνθηκαν.","Backoffice",5);
+}
+
